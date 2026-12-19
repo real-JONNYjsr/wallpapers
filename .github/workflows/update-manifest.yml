@@ -1,0 +1,91 @@
+name: Update manifest.json
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "manifest.json"
+      - ".github/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-manifest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Regenerate manifest.json
+        run: |
+          python3 - <<'EOF'
+          import datetime
+          import json
+          import pathlib
+          import re
+          import subprocess
+
+          IMAGE_EXT = re.compile(r"\.(png|jpe?g|webp|gif)$", re.IGNORECASE)
+          manifest_path = pathlib.Path("manifest.json")
+
+          existing_dates = {}
+          if manifest_path.exists():
+              try:
+                  data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                  for entry in data.get("wallpapers", []):
+                      if isinstance(entry, dict) and isinstance(entry.get("filename"), str) and entry.get("date"):
+                          existing_dates[entry["filename"]] = entry["date"]
+              except Exception:
+                  pass
+
+          def git_first_added_utc(filename: str) -> str:
+              out = subprocess.check_output(
+                  ["git", "log", "--diff-filter=A", "--follow", "--format=%aI", "--", filename],
+                  text=True,
+              )
+              dates = [line.strip() for line in out.splitlines() if line.strip()]
+              if dates:
+                  dt = datetime.datetime.fromisoformat(dates[-1]).astimezone(datetime.timezone.utc)
+                  return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+              return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          root_files = sorted(
+              [
+                  p.name
+                  for p in pathlib.Path(".").iterdir()
+                  if p.is_file() and IMAGE_EXT.search(p.name)
+              ],
+              key=str.lower,
+          )
+
+          wallpapers = [
+              {
+                  "filename": name,
+                  "date": existing_dates.get(name) or git_first_added_utc(name),
+              }
+              for name in root_files
+          ]
+
+          manifest_path.write_text(
+              json.dumps({"wallpapers": wallpapers}, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          print(f"Updated manifest.json with {len(wallpapers)} wallpapers.")
+          EOF
+
+      - name: Commit and push manifest.json if changed
+        run: |
+          if git diff --quiet manifest.json; then
+            echo "manifest.json is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add manifest.json
+          git commit -m "Update manifest.json [skip ci]"
+          git push
